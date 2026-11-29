@@ -6,11 +6,12 @@ use App\Jobs\SendOrderConfirmationEmail;
 use App\Mail\OrderConfirmationMail;
 use App\Models\Order;
 use App\Models\Product;
+use App\Models\QueueFailedJob;
+use App\Models\QueueJob;
 use App\Models\User;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Queue;
 use Laravel\Sanctum\Sanctum;
@@ -105,21 +106,21 @@ class OrderConfirmationEmailTest extends TestCase
         Mail::shouldReceive('to')->times(3)->andThrow(new RuntimeException('SMTP down'));
 
         SendOrderConfirmationEmail::dispatch($order);
-        $this->assertSame(1, DB::table('jobs')->count());
+        $this->assertSame(1, QueueJob::count());
 
         foreach (range(1, 3) as $attempt) {
             // Skip the backoff delay instead of sleeping.
-            DB::table('jobs')->update(['available_at' => now()->subSecond()->timestamp]);
+            QueueJob::query()->update(['available_at' => now()->subSecond()->timestamp]);
 
             Artisan::call('queue:work', ['--once' => true, '--queue' => 'default']);
 
             if ($attempt < 3) {
-                $this->assertSame(1, DB::table('jobs')->count(), "Job should be released for retry after attempt {$attempt}");
-                $this->assertSame(0, DB::table('failed_jobs')->count());
+                $this->assertSame(1, QueueJob::count(), "Job should be released for retry after attempt {$attempt}");
+                $this->assertSame(0, QueueFailedJob::count());
             }
         }
 
-        $this->assertSame(0, DB::table('jobs')->count());
-        $this->assertSame(1, DB::table('failed_jobs')->count());
+        $this->assertSame(0, QueueJob::count());
+        $this->assertSame(1, QueueFailedJob::count());
     }
 }
