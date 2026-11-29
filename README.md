@@ -1,1 +1,228 @@
-# lv_order_management
+# Order Management API
+
+A small Order Management REST API built with **Laravel 10**, **PHP 8.2+**, **MySQL** and **Laravel Sanctum**.
+
+## Progress
+
+| # | Feature | Status |
+|---|---------|--------|
+| 1 | Auth (register / login, Sanctum tokens, `admin` & `customer` roles) | Done |
+| 2 | Products (admin CRUD + soft delete, customer listing with search & pagination) | Done |
+| 3 | Orders (transactional stock reduction with row locking, enum status) | Pending |
+| 4 | Queued order-confirmation email (3 retries) | Pending |
+| 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Pending |
+| 6 | Admin report (top 5 products by quantity sold) | Pending |
+| 7 | Scheduled command (cancel stale pending orders, restore stock) | Pending |
+
+## Requirements
+
+- PHP 8.2+
+- Composer 2
+- MySQL 5.7+ / MariaDB 10.4+ (e.g. XAMPP)
+
+## Setup
+
+```bash
+# 1. Install dependencies
+composer install
+
+# 2. Environment
+cp .env.example .env
+php artisan key:generate
+```
+
+3. Create the databases (one for the app, one for the test suite):
+
+```sql
+CREATE DATABASE lv_order_management CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE lv_order_management_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+```
+
+4. Set the DB credentials in `.env` (`DB_DATABASE=lv_order_management`, `DB_USERNAME`, `DB_PASSWORD`).
+
+```bash
+# 5. Migrate and seed
+php artisan migrate --seed
+
+# 6. Serve
+php artisan serve
+```
+
+The API is now available at `http://127.0.0.1:8000/api`.
+
+### Seeded accounts
+
+| Role | Email | Password |
+|------|-------|----------|
+| admin | `admin@example.com` | `password` |
+| customer | `customer1@example.com` | `password` |
+| customer | `customer2@example.com` | `password` |
+
+Public registration always creates a **customer**; admins are created only via seeders.
+
+The seeder also creates 27 products (23 active, 4 inactive), including `SKU-HUB-001` with a stock of **1** for testing concurrent orders.
+
+## Running tests
+
+Tests run against the MySQL database `lv_order_management_test` (configured in `phpunit.xml`). MySQL is used instead of SQLite so that row locking behaves like production.
+
+```bash
+php artisan test
+```
+
+## Authentication
+
+All protected endpoints require a Sanctum token:
+
+```
+Authorization: Bearer <token>
+Accept: application/json
+```
+
+## Endpoints
+
+### Auth
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| POST | `/api/auth/register` | Public (throttled 10/min) | Register a customer, returns a token |
+| POST | `/api/auth/login` | Public (throttled 10/min) | Login, returns a token |
+| POST | `/api/auth/logout` | Bearer token | Revoke the current token |
+| GET | `/api/auth/me` | Bearer token | Current user profile |
+
+**Register** — `POST /api/auth/register`
+
+```json
+{
+  "name": "Jane Doe",
+  "email": "jane@example.com",
+  "password": "secret123",
+  "password_confirmation": "secret123"
+}
+```
+
+**Login** — `POST /api/auth/login`
+
+```json
+{
+  "email": "admin@example.com",
+  "password": "password"
+}
+```
+
+**Response** (register `201`, login `200`):
+
+```json
+{
+  "data": {
+    "user": { "id": 1, "name": "Admin User", "email": "admin@example.com", "role": "admin", "created_at": "2026-11-29T08:00:00+00:00" },
+    "token": "1|xxxxxxxxxxxxxxxx",
+    "token_type": "Bearer"
+  }
+}
+```
+
+### Products
+
+All product endpoints require a Bearer token.
+
+| Method | Endpoint | Admin | Customer | Description |
+|--------|----------|-------|----------|-------------|
+| GET | `/api/products` | All products | Active only | Paginated list, searchable |
+| GET | `/api/products/{id}` | Any product | Active only (inactive → 404) | Single product |
+| POST | `/api/products` | Yes | 403 | Create product |
+| PUT/PATCH | `/api/products/{id}` | Yes | 403 | Update product (partial updates allowed) |
+| DELETE | `/api/products/{id}` | Yes (soft delete) | 403 | Soft-delete product, returns `204` |
+
+**List query parameters** — `GET /api/products?search=mouse&per_page=10&page=2`
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `search` | string | Matches **name or SKU** (partial, case-insensitive) |
+| `per_page` | int 1–100 | Default `15` |
+| `page` | int | Page number |
+| `status` | `active` \| `inactive` | **Admin only**; ignored for customers |
+
+**Create** — `POST /api/products`
+
+```json
+{
+  "name": "Gaming Monitor",
+  "sku": "SKU-MON-001",
+  "price": 199.99,
+  "stock_quantity": 15,
+  "status": "active"
+}
+```
+
+Validation: `sku` is unique (including soft-deleted products), `price` ≥ 0.01 with max 2 decimals, `stock_quantity` ≥ 0, `status` is `active` or `inactive` (default `active`).
+
+**Product response:**
+
+```json
+{
+  "data": {
+    "id": 1,
+    "name": "Gaming Monitor",
+    "sku": "SKU-MON-001",
+    "price": "199.99",
+    "stock_quantity": 15,
+    "in_stock": true,
+    "status": "active",
+    "created_at": "2026-11-29T08:00:00+00:00",
+    "updated_at": "2026-11-29T08:00:00+00:00"
+  }
+}
+```
+
+`price` is returned as a string to preserve decimal precision. `updated_at` is only included for admins. List responses also include Laravel's standard `links` and `meta` pagination blocks.
+
+## Error format
+
+Every API error uses the same JSON shape with the appropriate HTTP status code:
+
+```json
+{
+  "message": "The email has already been taken.",
+  "errors": {
+    "email": ["The email has already been taken."]
+  }
+}
+```
+
+| Status | When |
+|--------|------|
+| 401 | Missing/invalid token, wrong login credentials |
+| 403 | Authenticated but not allowed (wrong role / not the owner) |
+| 404 | Resource or route not found |
+| 422 | Validation failed (`errors` key included) |
+| 500 | Unexpected server error |
+
+## Project structure
+
+```
+app/
+├── Enums/
+│   ├── UserRole.php                       # admin | customer
+│   └── ProductStatus.php                  # active | inactive
+├── Exceptions/Handler.php                 # consistent JSON error rendering
+├── Http/
+│   ├── Controllers/Api/
+│   │   ├── AuthController.php
+│   │   └── ProductController.php
+│   ├── Middleware/EnsureUserHasRole.php   # `role:admin` route middleware
+│   ├── Requests/
+│   │   ├── Auth/                          # RegisterRequest, LoginRequest
+│   │   └── Product/                       # List/Store/UpdateProductRequest
+│   └── Resources/                         # UserResource, ProductResource
+├── Models/                                # User, Product (soft deletes)
+├── Policies/ProductPolicy.php             # admin writes, customers read active only
+└── Services/                              # AuthService, ProductService
+```
+
+## Database
+
+| Table | Notes |
+|-------|-------|
+| `users` | `role` column (indexed, default `customer`) |
+| `products` | `sku` unique, `price` decimal(10,2), `stock_quantity` unsigned int, `status`, soft deletes; indexes on `name` and `(status, deleted_at)` |

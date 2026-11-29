@@ -57,8 +57,13 @@ class Handler extends ExceptionHandler
                 $e->getMessage() ?: 'Unauthenticated.',
                 null,
             ],
+            $e instanceof AuthorizationException && $e->status() === Response::HTTP_NOT_FOUND => [
+                Response::HTTP_NOT_FOUND,
+                'Resource not found.',
+                null,
+            ],
             $e instanceof AuthorizationException => [
-                Response::HTTP_FORBIDDEN,
+                $e->status() ?? Response::HTTP_FORBIDDEN,
                 $e->getMessage() ?: 'This action is unauthorized.',
                 null,
             ],
