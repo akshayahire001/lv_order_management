@@ -8,7 +8,7 @@ A small Order Management REST API built with **Laravel 10**, **PHP 8.2+**, **MyS
 |---|---------|--------|
 | 1 | Auth (register / login, Sanctum tokens, `admin` & `customer` roles) | Done |
 | 2 | Products (admin CRUD + soft delete, customer listing with search & pagination) | Done |
-| 3 | Orders (transactional stock reduction with row locking, enum status) | Pending |
+| 3 | Orders (transactional stock reduction with row locking, enum status) | Done |
 | 4 | Queued order-confirmation email (3 retries) | Pending |
 | 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Pending |
 | 6 | Admin report (top 5 products by quantity sold) | Pending |
@@ -60,7 +60,7 @@ The API is now available at `http://127.0.0.1:8000/api`.
 
 Public registration always creates a **customer**; admins are created only via seeders.
 
-The seeder also creates 27 products (23 active, 4 inactive), including `SKU-HUB-001` with a stock of **1** for testing concurrent orders.
+The seeder also creates 27 products (23 active, 4 inactive), including `SKU-HUB-001` with a stock of **1** for testing concurrent orders, and 3 orders per customer (placed through `OrderService`, so stock is reduced consistently).
 
 ## Running tests
 
@@ -177,6 +177,72 @@ Validation: `sku` is unique (including soft-deleted products), `price` ≥ 0.01 
 
 `price` is returned as a string to preserve decimal precision. `updated_at` is only included for admins. List responses also include Laravel's standard `links` and `meta` pagination blocks.
 
+### Orders
+
+All order endpoints require a Bearer token.
+
+| Method | Endpoint | Admin | Customer | Description |
+|--------|----------|-------|----------|-------------|
+| GET | `/api/orders` | All orders | Own orders only | Paginated (`per_page` 1–100, default 15), items included |
+| GET | `/api/orders/{id}` | Any order | Own only (others → **403**) | Single order with items |
+| POST | `/api/orders` | 403 | Yes | Place an order, returns `201` |
+
+**Place order** — `POST /api/orders`
+
+```json
+{
+  "items": [
+    { "product_id": 1, "quantity": 3 },
+    { "product_id": 2, "quantity": 2 }
+  ]
+}
+```
+
+Rules: 1–50 items, each `product_id` at most once, `quantity` 1–1000. The product must exist, be active and have enough stock — otherwise **422**:
+
+```json
+{
+  "message": "Insufficient stock for SKU-HUB-001. Available: 0.",
+  "errors": {
+    "items.0.quantity": ["Insufficient stock for SKU-HUB-001. Available: 0."]
+  }
+}
+```
+
+**Order response:**
+
+```json
+{
+  "data": {
+    "id": 10,
+    "user_id": 2,
+    "status": "pending",
+    "total": "256.97",
+    "items": [
+      { "id": 21, "product_id": 1, "product_name": "Wireless Mouse", "product_sku": "SKU-MOUSE-001", "unit_price": "25.99", "quantity": 3, "line_total": "77.97" },
+      { "id": 22, "product_id": 2, "product_name": "Mechanical Keyboard", "product_sku": "SKU-KEYB-001", "unit_price": "89.50", "quantity": 2, "line_total": "179.00" }
+    ],
+    "paid_at": null,
+    "cancelled_at": null,
+    "created_at": "2026-11-29T08:00:00+00:00"
+  }
+}
+```
+
+Order status is the PHP enum `App\Enums\OrderStatus`: `pending`, `paid`, `cancelled`, `shipped`. New orders start as `pending`.
+
+#### How stock and concurrency are handled
+
+`OrderService::placeOrder()` runs everything inside one `DB::transaction()`:
+
+1. Locks all requested product rows with `SELECT ... FOR UPDATE`, **sorted by id** so two orders sharing products always lock in the same order and cannot deadlock.
+2. Checks each product is active and has enough stock. Any failure throws a `422` and the whole transaction rolls back — nothing is partially ordered.
+3. Creates the order and line items and decrements stock.
+
+If two customers try to buy the last unit at the same time, the second transaction blocks on the row lock until the first commits, then sees `stock_quantity = 0` and gets a `422`. The transaction is retried up to 3 times if MySQL reports a deadlock.
+
+**Price snapshot:** each line stores `product_name`, `product_sku`, `unit_price` and `line_total` at order time, and the order stores its `total`. Later product edits do not change existing orders. Money is calculated in integer cents to avoid floating-point rounding errors.
+
 ## Error format
 
 Every API error uses the same JSON shape with the appropriate HTTP status code:
@@ -204,20 +270,25 @@ Every API error uses the same JSON shape with the appropriate HTTP status code:
 app/
 ├── Enums/
 │   ├── UserRole.php                       # admin | customer
-│   └── ProductStatus.php                  # active | inactive
+│   ├── ProductStatus.php                  # active | inactive
+│   └── OrderStatus.php                    # pending | paid | cancelled | shipped
 ├── Exceptions/Handler.php                 # consistent JSON error rendering
 ├── Http/
 │   ├── Controllers/Api/
 │   │   ├── AuthController.php
-│   │   └── ProductController.php
+│   │   ├── ProductController.php
+│   │   └── OrderController.php
 │   ├── Middleware/EnsureUserHasRole.php   # `role:admin` route middleware
 │   ├── Requests/
 │   │   ├── Auth/                          # RegisterRequest, LoginRequest
-│   │   └── Product/                       # List/Store/UpdateProductRequest
-│   └── Resources/                         # UserResource, ProductResource
-├── Models/                                # User, Product (soft deletes)
-├── Policies/ProductPolicy.php             # admin writes, customers read active only
-└── Services/                              # AuthService, ProductService
+│   │   ├── Product/                       # List/Store/UpdateProductRequest
+│   │   └── Order/                         # ListOrdersRequest, PlaceOrderRequest
+│   └── Resources/                         # User, Product, Order, OrderItem resources
+├── Models/                                # User, Product (soft deletes), Order, OrderItem
+├── Policies/
+│   ├── ProductPolicy.php                  # admin writes, customers read active only
+│   └── OrderPolicy.php                    # customers place & view own orders, admin views all
+└── Services/                              # AuthService, ProductService, OrderService
 ```
 
 ## Database
@@ -226,3 +297,5 @@ app/
 |-------|-------|
 | `users` | `role` column (indexed, default `customer`) |
 | `products` | `sku` unique, `price` decimal(10,2), `stock_quantity` unsigned int, `status`, soft deletes; indexes on `name` and `(status, deleted_at)` |
+| `orders` | FK `user_id` (restrict delete), `status`, `total` decimal(12,2), `paid_at`, `cancelled_at`; indexes on `(user_id, created_at)` and `(status, created_at)` |
+| `order_items` | FK `order_id` (cascade), FK `product_id` (restrict); snapshot `product_name`, `product_sku`, `unit_price`, `quantity`, `line_total`; unique `(order_id, product_id)`, index `(product_id, quantity)` |
