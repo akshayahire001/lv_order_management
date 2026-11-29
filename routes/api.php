@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\AdminReportController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\OrderController;
 use App\Http\Controllers\Api\PaymentWebhookController;
@@ -33,4 +34,8 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Customers place and see only their own orders (OrderPolicy); admins can view all.
     Route::apiResource('orders', OrderController::class)->only(['index', 'show', 'store']);
+
+    Route::middleware('role:admin')->prefix('admin/reports')->group(function () {
+        Route::get('top-products', [AdminReportController::class, 'topProducts']);
+    });
 });

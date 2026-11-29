@@ -11,7 +11,7 @@ A small Order Management REST API built with **Laravel 10**, **PHP 8.2+**, **MyS
 | 3 | Orders (transactional stock reduction with row locking, enum status) | Done |
 | 4 | Queued order-confirmation email (3 retries) | Done |
 | 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Done |
-| 6 | Admin report (top 5 products by quantity sold) | Pending |
+| 6 | Admin report (top 5 products by quantity sold) | Done |
 | 7 | Scheduled command (cancel stale pending orders, restore stock) | Pending |
 
 ## Requirements
@@ -265,6 +265,40 @@ php artisan queue:failed          # list permanently failed jobs
 php artisan queue:retry all       # re-queue failed jobs
 ```
 
+### Admin reports
+
+Admin-only (Bearer token + `role: admin`).
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| GET | `/api/admin/reports/top-products` | Top **5** products by quantity sold in a date range |
+
+**Query parameters**
+
+| Param | Required | Format | Description |
+|-------|----------|--------|-------------|
+| `from` | Yes | `Y-m-d` | Range start (inclusive, start of day) |
+| `to` | Yes | `Y-m-d` | Range end (inclusive, end of day); must be ≥ `from` |
+
+Example: `GET /api/admin/reports/top-products?from=2026-06-01&to=2026-06-30`
+
+**Response `200`**
+
+```json
+{
+  "data": {
+    "from": "2026-06-01",
+    "to": "2026-06-30",
+    "products": [
+      { "product_id": 1, "name": "Wireless Mouse", "sku": "SKU-MOUSE-001", "quantity_sold": 50 },
+      { "product_id": 2, "name": "Mechanical Keyboard", "sku": "SKU-KEYB-001", "quantity_sold": 40 }
+    ]
+  }
+}
+```
+
+The report uses **one aggregate Eloquent query** — `order_items` joined to `orders` and `products`, `SUM(quantity)` grouped by product, `ORDER BY quantity_sold DESC LIMIT 5`. Non-`cancelled` orders only; `created_at` must fall within the range. Multiple order lines for the same product in the range are summed.
+
 ### Payment webhook
 
 No Bearer token — authenticity is proved with an HMAC signature. Read the secret from config (set `PAYMENT_WEBHOOK_SECRET` in `.env`, exposed as `config('services.payment.webhook_secret')`).
@@ -368,7 +402,8 @@ app/
 │   │   ├── AuthController.php
 │   │   ├── ProductController.php
 │   │   ├── OrderController.php
-│   │   └── PaymentWebhookController.php
+│   │   ├── PaymentWebhookController.php
+│   │   └── AdminReportController.php
 │   ├── Middleware/
 │   │   ├── EnsureUserHasRole.php          # `role:admin` route middleware
 │   │   └── VerifyPaymentWebhookSignature.php
@@ -376,7 +411,8 @@ app/
 │   │   ├── Auth/                          # RegisterRequest, LoginRequest
 │   │   ├── Product/                       # List/Store/UpdateProductRequest
 │   │   ├── Order/                         # ListOrdersRequest, PlaceOrderRequest
-│   │   └── Webhook/                       # PaymentWebhookRequest
+│   │   ├── Webhook/                       # PaymentWebhookRequest
+│   │   └── Report/                        # TopProductsReportRequest
 │   └── Resources/                         # User, Product, Order, OrderItem, PaymentWebhook
 ├── Jobs/SendOrderConfirmationEmail.php    # queued, 3 tries, backoff
 ├── Mail/OrderConfirmationMail.php         # Markdown mailable (resources/views/emails/orders)
@@ -384,7 +420,7 @@ app/
 ├── Policies/
 │   ├── ProductPolicy.php                  # admin writes, customers read active only
 │   └── OrderPolicy.php                    # customers place & view own orders, admin views all
-└── Services/                              # AuthService, ProductService, OrderService, PaymentWebhookService
+└── Services/                              # AuthService, ProductService, OrderService, PaymentWebhookService, ReportService
 ```
 
 ## Database
