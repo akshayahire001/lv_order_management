@@ -12,7 +12,7 @@ A small Order Management REST API built with **Laravel 10**, **PHP 8.2+**, **MyS
 | 4 | Queued order-confirmation email (3 retries) | Done |
 | 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Done |
 | 6 | Admin report (top 5 products by quantity sold) | Done |
-| 7 | Scheduled command (cancel stale pending orders, restore stock) | Pending |
+| 7 | Scheduled command (cancel stale pending orders, restore stock) | Done |
 
 ## Requirements
 
@@ -55,9 +55,28 @@ php artisan serve
 
 # 7. Start a queue worker in a second terminal (sends the order-confirmation emails)
 php artisan queue:work
+
+# 8. (Production / cron) run the Laravel scheduler every minute
+# * * * * * cd /path/to/project && php artisan schedule:run >> /dev/null 2>&1
 ```
 
 The API is now available at `http://127.0.0.1:8000/api`.
+
+## Postman collection
+
+Import [`postman/Order_Management_API.postman_collection.json`](postman/Order_Management_API.postman_collection.json) into Postman.
+
+| Collection variable | Default | Purpose |
+|---------------------|---------|---------|
+| `baseUrl` | `http://127.0.0.1:8000` | API base URL |
+| `adminToken` | *(auto)* | Set by **Login (Admin)** test script |
+| `customerToken` | *(auto)* | Set by **Login (Customer)** test script |
+| `productId` | `1` | Used in product/order requests |
+| `orderId` | `1` | Used in order show & webhook |
+| `transactionId` | `txn_postman_001` | Webhook idempotency key |
+| `webhookSecret` | `local-webhook-secret-change-me` | Must match `PAYMENT_WEBHOOK_SECRET` |
+
+**Suggested flow:** Login (Admin) → Login (Customer) → List Products → Place Order → Payment Webhook → Top Products Report. Webhook requests auto-compute `X-Signature` via a pre-request script.
 
 Without a running worker, orders are still placed normally; the confirmation jobs simply wait in the `jobs` table until a worker starts. With `MAIL_MAILER=log`, sent emails are written to `storage/logs/laravel.log`.
 
@@ -265,6 +284,32 @@ php artisan queue:failed          # list permanently failed jobs
 php artisan queue:retry all       # re-queue failed jobs
 ```
 
+### Scheduled maintenance
+
+**Command:** `php artisan orders:cancel-stale-pending`
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--minutes` | `30` | Cancel `pending` orders older than this many minutes |
+
+What it does (Eloquent + row locks, one transaction per order):
+
+1. Finds `pending` orders with `created_at` older than the threshold.
+2. Locks each order and its product rows (`lockForUpdate`, products sorted by id).
+3. Skips orders that are no longer `pending` (e.g. paid via webhook while waiting).
+4. **Increments** `products.stock_quantity` for every line item.
+5. Sets order `status` → `cancelled` and `cancelled_at` → now.
+
+Registered in `app/Console/Kernel.php` to run **`everyMinute()`** with `withoutOverlapping()`.
+
+```bash
+# Run once manually
+php artisan orders:cancel-stale-pending
+
+# Inspect the schedule
+php artisan schedule:list
+```
+
 ### Admin reports
 
 Admin-only (Bearer token + `role: admin`).
@@ -420,7 +465,8 @@ app/
 ├── Policies/
 │   ├── ProductPolicy.php                  # admin writes, customers read active only
 │   └── OrderPolicy.php                    # customers place & view own orders, admin views all
-└── Services/                              # AuthService, ProductService, OrderService, PaymentWebhookService, ReportService
+├── Console/Commands/CancelStalePendingOrders.php
+└── Services/                              # Auth, Product, Order, PaymentWebhook, Report, StaleOrderCancellation
 ```
 
 ## Database
