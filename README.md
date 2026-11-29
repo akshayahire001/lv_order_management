@@ -10,7 +10,7 @@ A small Order Management REST API built with **Laravel 10**, **PHP 8.2+**, **MyS
 | 2 | Products (admin CRUD + soft delete, customer listing with search & pagination) | Done |
 | 3 | Orders (transactional stock reduction with row locking, enum status) | Done |
 | 4 | Queued order-confirmation email (3 retries) | Done |
-| 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Pending |
+| 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Done |
 | 6 | Admin report (top 5 products by quantity sold) | Pending |
 | 7 | Scheduled command (cancel stale pending orders, restore stock) | Pending |
 
@@ -43,6 +43,7 @@ CREATE DATABASE lv_order_management_test CHARACTER SET utf8mb4 COLLATE utf8mb4_u
 ```env
 QUEUE_CONNECTION=database
 MAIL_MAILER=log
+PAYMENT_WEBHOOK_SECRET=change-me-to-a-long-random-string
 ```
 
 ```bash
@@ -264,6 +265,62 @@ php artisan queue:failed          # list permanently failed jobs
 php artisan queue:retry all       # re-queue failed jobs
 ```
 
+### Payment webhook
+
+No Bearer token — authenticity is proved with an HMAC signature. Read the secret from config (set `PAYMENT_WEBHOOK_SECRET` in `.env`, exposed as `config('services.payment.webhook_secret')`).
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| POST | `/api/webhooks/payment` | `X-Signature` HMAC | Mark an order as paid (idempotent) |
+
+**Headers**
+
+| Header | Value |
+|--------|-------|
+| `Content-Type` | `application/json` |
+| `X-Signature` | `hash_hmac('sha256', <raw request body>, PAYMENT_WEBHOOK_SECRET)` |
+
+The signature must be computed on the **raw HTTP body bytes** exactly as sent. A plain hex digest is accepted, or a prefixed form such as `sha256=<hex>`.
+
+**Body**
+
+```json
+{
+  "transaction_id": "txn_abc123",
+  "order_id": 10
+}
+```
+
+**Success `200`**
+
+```json
+{
+  "data": {
+    "duplicate": false,
+    "transaction_id": "txn_abc123",
+    "order": { "id": 10, "status": "paid", "paid_at": "2026-11-29T08:05:00+00:00", "...": "..." }
+  }
+}
+```
+
+On the **first** call for a `transaction_id`, the order moves from `pending` → `paid` and a row is inserted into `payments`. On a **repeat** call with the same `transaction_id`, the response has `"duplicate": true`, the order is not modified again, and only one `payments` row exists — idempotency is enforced by the unique index on `transaction_id` and checked with Eloquent only.
+
+**Errors**
+
+| Status | When |
+|--------|------|
+| 401 | Missing or invalid `X-Signature` |
+| 422 | Invalid payload, unknown order, or order not payable (e.g. `cancelled`) |
+| 500 | `PAYMENT_WEBHOOK_SECRET` not configured |
+
+**Signing example (PHP)**
+
+```php
+$body = json_encode(['transaction_id' => 'txn_abc123', 'order_id' => 10]);
+$signature = hash_hmac('sha256', $body, env('PAYMENT_WEBHOOK_SECRET'));
+// POST with header: X-Signature: {$signature}
+```
+
 #### How stock and concurrency are handled
 
 `OrderService::placeOrder()` runs everything inside one `DB::transaction()`:
@@ -291,7 +348,7 @@ Every API error uses the same JSON shape with the appropriate HTTP status code:
 
 | Status | When |
 |--------|------|
-| 401 | Missing/invalid token, wrong login credentials |
+| 401 | Missing/invalid token, wrong login credentials, invalid payment webhook signature |
 | 403 | Authenticated but not allowed (wrong role / not the owner) |
 | 404 | Resource or route not found |
 | 422 | Validation failed (`errors` key included) |
@@ -310,20 +367,24 @@ app/
 │   ├── Controllers/Api/
 │   │   ├── AuthController.php
 │   │   ├── ProductController.php
-│   │   └── OrderController.php
-│   ├── Middleware/EnsureUserHasRole.php   # `role:admin` route middleware
+│   │   ├── OrderController.php
+│   │   └── PaymentWebhookController.php
+│   ├── Middleware/
+│   │   ├── EnsureUserHasRole.php          # `role:admin` route middleware
+│   │   └── VerifyPaymentWebhookSignature.php
 │   ├── Requests/
 │   │   ├── Auth/                          # RegisterRequest, LoginRequest
 │   │   ├── Product/                       # List/Store/UpdateProductRequest
-│   │   └── Order/                         # ListOrdersRequest, PlaceOrderRequest
-│   └── Resources/                         # User, Product, Order, OrderItem resources
+│   │   ├── Order/                         # ListOrdersRequest, PlaceOrderRequest
+│   │   └── Webhook/                       # PaymentWebhookRequest
+│   └── Resources/                         # User, Product, Order, OrderItem, PaymentWebhook
 ├── Jobs/SendOrderConfirmationEmail.php    # queued, 3 tries, backoff
 ├── Mail/OrderConfirmationMail.php         # Markdown mailable (resources/views/emails/orders)
-├── Models/                                # User, Product (soft deletes), Order, OrderItem
+├── Models/                                # User, Product, Order, OrderItem, Payment, QueueJob
 ├── Policies/
 │   ├── ProductPolicy.php                  # admin writes, customers read active only
 │   └── OrderPolicy.php                    # customers place & view own orders, admin views all
-└── Services/                              # AuthService, ProductService, OrderService
+└── Services/                              # AuthService, ProductService, OrderService, PaymentWebhookService
 ```
 
 ## Database
@@ -335,3 +396,4 @@ app/
 | `jobs` / `failed_jobs` | Laravel database queue tables (pending and permanently failed queue jobs) |
 | `orders` | FK `user_id` (restrict delete), `status`, `total` decimal(12,2), `paid_at`, `cancelled_at`; indexes on `(user_id, created_at)` and `(status, created_at)` |
 | `order_items` | FK `order_id` (cascade), FK `product_id` (restrict); snapshot `product_name`, `product_sku`, `unit_price`, `quantity`, `line_total`; unique `(order_id, product_id)`, index `(product_id, quantity)` |
+| `payments` | FK `order_id` (restrict), **`transaction_id` unique** — idempotency key for webhooks |

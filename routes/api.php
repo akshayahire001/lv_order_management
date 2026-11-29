@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\OrderController;
+use App\Http\Controllers\Api\PaymentWebhookController;
 use App\Http\Controllers\Api\ProductController;
 use Illuminate\Support\Facades\Route;
 
@@ -22,6 +23,9 @@ Route::prefix('auth')->group(function () {
         Route::get('me', [AuthController::class, 'me']);
     });
 });
+
+Route::post('webhooks/payment', PaymentWebhookController::class)
+    ->middleware('payment.webhook.signature');
 
 Route::middleware('auth:sanctum')->group(function () {
     // Read access for every role (customers see active products only); writes are admin-only via ProductPolicy.
