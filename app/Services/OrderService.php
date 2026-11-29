@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Enums\OrderStatus;
+use App\Jobs\SendOrderConfirmationEmail;
 use App\Models\Order;
 use App\Models\Product;
 use App\Models\User;
@@ -44,7 +45,7 @@ class OrderService
      */
     public function placeOrder(User $user, array $items): Order
     {
-        return DB::transaction(function () use ($user, $items) {
+        $order = DB::transaction(function () use ($user, $items) {
             $products = $this->lockProducts(array_column($items, 'product_id'));
 
             $lines = [];
@@ -106,6 +107,12 @@ class OrderService
 
             return $order->load('items');
         }, self::TRANSACTION_ATTEMPTS);
+
+        // Dispatched only after the transaction has committed, so a worker can never
+        // pick up the job before the order exists, and a rolled-back order sends nothing.
+        SendOrderConfirmationEmail::dispatch($order);
+
+        return $order;
     }
 
     /**

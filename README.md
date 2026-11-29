@@ -9,7 +9,7 @@ A small Order Management REST API built with **Laravel 10**, **PHP 8.2+**, **MyS
 | 1 | Auth (register / login, Sanctum tokens, `admin` & `customer` roles) | Done |
 | 2 | Products (admin CRUD + soft delete, customer listing with search & pagination) | Done |
 | 3 | Orders (transactional stock reduction with row locking, enum status) | Done |
-| 4 | Queued order-confirmation email (3 retries) | Pending |
+| 4 | Queued order-confirmation email (3 retries) | Done |
 | 5 | Payment webhook (HMAC-SHA256 signature, idempotent) | Pending |
 | 6 | Admin report (top 5 products by quantity sold) | Pending |
 | 7 | Scheduled command (cancel stale pending orders, restore stock) | Pending |
@@ -38,7 +38,12 @@ CREATE DATABASE lv_order_management CHARACTER SET utf8mb4 COLLATE utf8mb4_unicod
 CREATE DATABASE lv_order_management_test CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 ```
 
-4. Set the DB credentials in `.env` (`DB_DATABASE=lv_order_management`, `DB_USERNAME`, `DB_PASSWORD`).
+4. Set the DB credentials in `.env` (`DB_DATABASE=lv_order_management`, `DB_USERNAME`, `DB_PASSWORD`). Make sure these are set too:
+
+```env
+QUEUE_CONNECTION=database
+MAIL_MAILER=log
+```
 
 ```bash
 # 5. Migrate and seed
@@ -46,9 +51,14 @@ php artisan migrate --seed
 
 # 6. Serve
 php artisan serve
+
+# 7. Start a queue worker in a second terminal (sends the order-confirmation emails)
+php artisan queue:work
 ```
 
 The API is now available at `http://127.0.0.1:8000/api`.
+
+Without a running worker, orders are still placed normally; the confirmation jobs simply wait in the `jobs` table until a worker starts. With `MAIL_MAILER=log`, sent emails are written to `storage/logs/laravel.log`.
 
 ### Seeded accounts
 
@@ -231,6 +241,29 @@ Rules: 1–50 items, each `product_id` at most once, `quantity` 1–1000. The pr
 
 Order status is the PHP enum `App\Enums\OrderStatus`: `pending`, `paid`, `cancelled`, `shipped`. New orders start as `pending`.
 
+#### Order confirmation email (queued job)
+
+After an order is committed, `OrderService` dispatches `App\Jobs\SendOrderConfirmationEmail`, which sends `App\Mail\OrderConfirmationMail` (a Markdown email listing the items and total) to the customer.
+
+| Setting | Value |
+|---------|-------|
+| Queue driver | `database` (`jobs` table) |
+| `$tries` | **3** (initial attempt + 2 retries, then moved to `failed_jobs`) |
+| `$backoff` | `[10, 60]` seconds before attempt 2 and 3 |
+| `$timeout` | 30 seconds |
+| Order deleted before the job runs | job is silently discarded (`$deleteWhenMissingModels`) |
+| After final failure | `failed()` writes an error to the log; the job can be re-run with `php artisan queue:retry all` |
+
+The job is dispatched **after** the database transaction commits, so a worker can never see an order that does not exist yet, and an order that is rolled back (e.g. 422 insufficient stock) sends no email.
+
+Useful commands:
+
+```bash
+php artisan queue:work            # process jobs
+php artisan queue:failed          # list permanently failed jobs
+php artisan queue:retry all       # re-queue failed jobs
+```
+
 #### How stock and concurrency are handled
 
 `OrderService::placeOrder()` runs everything inside one `DB::transaction()`:
@@ -284,6 +317,8 @@ app/
 │   │   ├── Product/                       # List/Store/UpdateProductRequest
 │   │   └── Order/                         # ListOrdersRequest, PlaceOrderRequest
 │   └── Resources/                         # User, Product, Order, OrderItem resources
+├── Jobs/SendOrderConfirmationEmail.php    # queued, 3 tries, backoff
+├── Mail/OrderConfirmationMail.php         # Markdown mailable (resources/views/emails/orders)
 ├── Models/                                # User, Product (soft deletes), Order, OrderItem
 ├── Policies/
 │   ├── ProductPolicy.php                  # admin writes, customers read active only
@@ -297,5 +332,6 @@ app/
 |-------|-------|
 | `users` | `role` column (indexed, default `customer`) |
 | `products` | `sku` unique, `price` decimal(10,2), `stock_quantity` unsigned int, `status`, soft deletes; indexes on `name` and `(status, deleted_at)` |
+| `jobs` / `failed_jobs` | Laravel database queue tables (pending and permanently failed queue jobs) |
 | `orders` | FK `user_id` (restrict delete), `status`, `total` decimal(12,2), `paid_at`, `cancelled_at`; indexes on `(user_id, created_at)` and `(status, created_at)` |
 | `order_items` | FK `order_id` (cascade), FK `product_id` (restrict); snapshot `product_name`, `product_sku`, `unit_price`, `quantity`, `line_total`; unique `(order_id, product_id)`, index `(product_id, quantity)` |
